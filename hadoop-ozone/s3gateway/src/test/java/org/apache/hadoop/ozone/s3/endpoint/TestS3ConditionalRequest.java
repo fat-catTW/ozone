@@ -80,7 +80,15 @@ class TestS3ConditionalRequest {
       "'', '', false",
       ", 'Tue, 31 Dec 2019 23:59:59 GMT', false",
       ", 'Wed, 01 Jan 2020 00:00:00 GMT', true",
-      ", 'Wed, 01 Jan 2020 00:00:01 GMT', false"
+      ", 'Wed, 01 Jan 2020 00:00:01 GMT', false",
+      "etag, 'Wednesday, 01-Jan-20 00:00:00 GMT', false",
+      "etag, 'Wed Jan  1 00:00:00 2020', false",
+      ", 'Tuesday, 31-Dec-19 23:59:59 GMT', false",
+      ", 'Wednesday, 01-Jan-20 00:00:00 GMT', true",
+      ", 'Wednesday, 01-Jan-20 00:00:01 GMT', false",
+      ", 'Tue Dec 31 23:59:59 2019', false",
+      ", 'Wed Jan  1 00:00:00 2020', true",
+      ", 'Wed Jan  1 00:00:01 2020', false"
   })
   void testIfRange(String eTag, String ifRange, boolean rangeApplies) {
     assertEquals(rangeApplies, evaluateIfRange(eTag, ifRange, "host"));
@@ -132,5 +140,42 @@ class TestS3ConditionalRequest {
     when(headers.getHeaderString(modifiedHeader)).thenReturn(null);
     when(headers.getHeaderString(unmodifiedHeader)).thenReturn(OzoneUtils.formatTime(since.toEpochMilli()));
     assertNull(S3ConditionalRequest.evaluatePreconditions(headers, "key", key, context));
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "'Wed, 01 Jan 2020 00:00:00 GMT', false, true",
+      "'Wednesday, 01-Jan-20 00:00:00 GMT', false, true",
+      "'Wed Jan  1 00:00:00 2020', false, true",
+      "'Tue, 31 Dec 2019 23:59:59 GMT', true, false",
+      "'Tuesday, 31-Dec-19 23:59:59 GMT', true, false",
+      "'Tue Dec 31 23:59:59 2019', true, false",
+      // A two-digit year that would be more than 50 years in the future is in the past
+      "'Sunday, 06-Nov-94 08:49:37 GMT', true, false",
+      // Malformed dates are ignored
+      "'Wednesday, 01-Jan-20', true, true",
+      "'Wed Jan  1 2020', true, true"
+  })
+  void testDateFormats(String date, boolean modifiedSince, boolean unmodifiedSince) {
+    for (PreconditionContext context : PreconditionContext.values()) {
+      boolean read = context == PreconditionContext.READ;
+      assertEquals(modifiedSince ? 200 : read ? 304 : 412, evaluateDate(context,
+          read ? S3Consts.IF_MODIFIED_SINCE_HEADER : S3Consts.COPY_SOURCE_IF_MODIFIED_SINCE, date));
+      assertEquals(unmodifiedSince ? 200 : 412, evaluateDate(context,
+          read ? S3Consts.IF_UNMODIFIED_SINCE_HEADER : S3Consts.COPY_SOURCE_IF_UNMODIFIED_SINCE, date));
+    }
+  }
+
+  private static int evaluateDate(PreconditionContext context, String header, String date) {
+    HttpHeaders headers = mock(HttpHeaders.class);
+    when(headers.getHeaderString(header)).thenReturn(date);
+    OzoneKey key = mock(OzoneKey.class);
+    when(key.getMetadata()).thenReturn(Collections.emptyMap());
+    when(key.getModificationTime()).thenReturn(Instant.parse("2020-01-01T00:00:00.500Z"));
+    try (Response response = S3ConditionalRequest.evaluatePreconditions(headers, "key", key, context)) {
+      return response == null ? 200 : response.getStatus();
+    } catch (OS3Exception ex) {
+      return ex.getHttpCode();
+    }
   }
 }

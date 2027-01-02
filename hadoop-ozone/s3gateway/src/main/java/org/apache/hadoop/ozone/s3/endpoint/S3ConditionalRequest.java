@@ -26,8 +26,15 @@ import static org.apache.hadoop.ozone.s3.util.S3Utils.wrapInQuotes;
 
 import java.text.ParseException;
 import java.time.Instant;
+import java.time.Year;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import javax.ws.rs.core.HttpHeaders;
 import javax.ws.rs.core.Response;
@@ -46,6 +53,21 @@ import org.apache.hadoop.ozone.web.utils.OzoneUtils;
  * Shared parsing and evaluation for S3 conditional requests.
  */
 final class S3ConditionalRequest {
+
+  /**
+   * Obsolete RFC 850 date, e.g. {@code Sunday, 06-Nov-94 08:49:37 GMT}. As RFC 9110, section 5.6.7 requires, a year
+   * that would be more than 50 years in the future is in the past.
+   */
+  private static final DateTimeFormatter RFC_850_DATE = new DateTimeFormatterBuilder()
+      .appendPattern("EEEE, dd-MMM-")
+      .appendValueReduced(ChronoField.YEAR, 2, 2, Year.now(ZoneOffset.UTC).getValue() - 49)
+      .appendPattern(" HH:mm:ss 'GMT'")
+      .toFormatter(Locale.US)
+      .withZone(ZoneOffset.UTC);
+
+  /** Obsolete asctime date, e.g. {@code Sun Nov  6 08:49:37 1994}. */
+  private static final DateTimeFormatter ASCTIME_DATE =
+      DateTimeFormatter.ofPattern("EEE MMM ppd HH:mm:ss uuuu", Locale.US).withZone(ZoneOffset.UTC);
 
   private S3ConditionalRequest() {
   }
@@ -162,7 +184,12 @@ final class S3ConditionalRequest {
     // the same Last-Modified. It counts only for keys without an ETag, e.g. written through ofs. Chrome can add it to
     // range requests for them, and PDF.js can fail if it gets the whole file instead.
     String eTag = key.getMetadata().get(OzoneConsts.ETAG);
-    return ifRange.equals(StringUtils.isEmpty(eTag) ? ObjectEndpoint.formatLastModified(key) : wrapInQuotes(eTag));
+    if (!StringUtils.isEmpty(eTag)) {
+      return ifRange.equals(wrapInQuotes(eTag));
+    }
+    return ifRange.equals(ObjectEndpoint.formatLastModified(key))
+        || ifRange.equals(RFC_850_DATE.format(key.getModificationTime()))
+        || ifRange.equals(ASCTIME_DATE.format(key.getModificationTime()));
   }
 
   static WriteConditions parseWriteConditions(HttpHeaders headers,
@@ -275,13 +302,23 @@ final class S3ConditionalRequest {
       return null;
     }
     try {
-      Instant since = Instant.ofEpochMilli(OzoneUtils.formatDate(headerValue));
+      Instant since = parseHttpDate(headerValue);
       if (since.isAfter(Instant.now())) {
         return null;
       }
       return since.truncatedTo(ChronoUnit.SECONDS);
-    } catch (IllegalArgumentException | ParseException ex) {
+    } catch (IllegalArgumentException | DateTimeParseException ex) {
       return null;
+    }
+  }
+
+  /** Parses a date in any of the three formats of RFC 9110, section 5.6.7. */
+  private static Instant parseHttpDate(String value) {
+    try {
+      return Instant.ofEpochMilli(OzoneUtils.formatDate(value));
+    } catch (ParseException ex) {
+      DateTimeFormatter format = value.contains(",") ? RFC_850_DATE : ASCTIME_DATE;
+      return format.parse(value, Instant::from);
     }
   }
 
