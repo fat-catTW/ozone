@@ -203,13 +203,17 @@ final class MultipartUploadPart {
             ozoneBucket.getVolumeName(), sourceBucket, sourceKey));
     final String range = endpoint.getHeaders().getHeaderString(COPY_SOURCE_HEADER_RANGE);
     final long sourceSize = sourceKeyDetails.getDataSize();
-    final RangeHeader rangeHeader = parseCopyRange(range, sourceSize);
+    final RangeHeader rangeHeader = parseCopyRange(range);
     final long length = rangeHeader != null
         ? rangeHeader.getEndOffset() - rangeHeader.getStartOffset() + 1
         : sourceSize;
 
+    // Like in S3, a failed source condition takes precedence over a range beyond the end of the source.
     S3ConditionalRequest.evaluatePreconditions(endpoint.getHeaders(), sourceBucket + "/" + sourceKey,
         sourceKeyDetails, S3ConditionalRequest.PreconditionContext.COPY_SOURCE);
+    if (rangeHeader != null && rangeHeader.getEndOffset() >= sourceSize) {
+      throw newError(S3ErrorTable.INVALID_RANGE, range);
+    }
 
     final MessageDigest md5Digest = getMD5DigestInstance();
     final CopiedPart copied;
@@ -254,7 +258,7 @@ final class MultipartUploadPart {
     return new CopiedPart(ozoneOutputStream.getCommitUploadPartInfo(), copyLength, metadataLatencyNs);
   }
 
-  private static RangeHeader parseCopyRange(String range, long sourceSize) throws OS3Exception {
+  private static RangeHeader parseCopyRange(String range) throws OS3Exception {
     if (range == null) {
       return null;
     }
@@ -264,7 +268,7 @@ final class MultipartUploadPart {
     }
     long startOffset = Long.parseLong(matcher.group("start"));
     long endOffset = Long.parseLong(matcher.group("end"));
-    if (startOffset > endOffset || endOffset >= sourceSize) {
+    if (startOffset > endOffset) {
       throw newError(S3ErrorTable.INVALID_RANGE, range);
     }
     return new RangeHeader(startOffset, endOffset, false, false);

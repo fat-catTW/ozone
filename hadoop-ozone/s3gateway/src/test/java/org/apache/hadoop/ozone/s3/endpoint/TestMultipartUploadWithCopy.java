@@ -396,6 +396,34 @@ public class TestMultipartUploadWithCopy {
     assertEquals(partETag, parts.getPartInfoList().get(0).getETag());
   }
 
+  @ParameterizedTest
+  @CsvSource({
+      "false, bytes=0-9999, PreconditionFailed, 412",
+      "true, bytes=0-9999, InvalidRange, 416",
+      "false, bytes=3-1, InvalidRange, 416",
+      "false, bytes=0, InvalidArgument, 400"
+  })
+  public void testMultipartETagWithInvalidRange(boolean matching, String range, String errorCode, int httpCode)
+      throws Exception {
+    String key = "etag-invalid-range";
+    setHeaders();
+    String uploadID = initiateMultipartUpload(endpoint, OzoneConsts.S3_BUCKET, key);
+    uploadPart(endpoint, OzoneConsts.S3_BUCKET, key, 1, uploadID, EXISTING_KEY_CONTENT);
+    OzoneBucket bucket = client.getObjectStore().getS3Bucket(OzoneConsts.S3_BUCKET);
+    String partETag = bucket.listParts(key, uploadID, 0, 100).getPartInfoList().get(0).getETag();
+    setHeaders(Map.of(
+        COPY_SOURCE_HEADER, OzoneConsts.S3_BUCKET + "/" + EXISTING_KEY,
+        COPY_SOURCE_IF_MATCH, "\"" + (matching ? DigestUtils.md5Hex(EXISTING_KEY_CONTENT) : "wrong-etag") + "\"",
+        COPY_SOURCE_HEADER_RANGE, range));
+    OS3Exception ex = assertThrows(OS3Exception.class,
+        () -> put(endpoint, OzoneConsts.S3_BUCKET, key, 1, uploadID, ""));
+    assertEquals(errorCode, ex.getCode());
+    assertEquals(httpCode, ex.getHttpCode());
+    OzoneMultipartUploadPartListParts parts = bucket.listParts(key, uploadID, 0, 100);
+    assertEquals(1, parts.getPartInfoList().size());
+    assertEquals(partETag, parts.getPartInfoList().get(0).getETag());
+  }
+
   @Test
   public void testMultipartTSHeaders() throws Exception {
     for (CopyIfTimestampTestCase t : CopyIfTimestampTestCase.values()) {
