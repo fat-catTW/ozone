@@ -26,6 +26,7 @@ import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.assertSuccee
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.get;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.put;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_ARGUMENT;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_PART;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_RANGE;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_REQUEST;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_URI;
@@ -46,11 +47,15 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayInputStream;
@@ -80,6 +85,7 @@ import org.apache.hadoop.ozone.client.OzoneKeyDetails;
 import org.apache.hadoop.ozone.client.S3KeyReadResult;
 import org.apache.hadoop.ozone.client.io.OzoneInputStream;
 import org.apache.hadoop.ozone.client.protocol.ClientProtocol;
+import org.apache.hadoop.ozone.om.exceptions.OMException;
 import org.apache.hadoop.ozone.om.helpers.LifecycleExpirationInfo;
 import org.apache.hadoop.ozone.s3.HeaderPreprocessor;
 import org.apache.hadoop.ozone.s3.exception.OS3Exception;
@@ -263,6 +269,36 @@ public class TestObjectGet {
     response = get(rest, BUCKET_NAME, KEY_NAME);
     assertEquals(Response.Status.NOT_MODIFIED.getStatusCode(),
         response.getStatus());
+  }
+
+  @Test
+  public void testGetPreconditionsTakePrecedenceOverNonexistentPart() throws Exception {
+    String eTag = get(rest, BUCKET_NAME, KEY_NAME).getHeaderString(HttpHeaders.ETAG);
+    assertNotNull(eTag);
+
+    OzoneClient client = spy(rest.getClient());
+    ClientProtocol proxy = spy(client.getProxy());
+    doReturn(proxy).when(client).getProxy();
+    doThrow(new OMException(OMException.ResultCodes.INVALID_PART))
+        .when(proxy).getS3KeyDetailsWithExpiration(anyString(), anyString(), anyInt());
+    ObjectEndpoint endpoint = EndpointBuilder.newObjectEndpointBuilder()
+        .setClient(client)
+        .setHeaders(headers)
+        .build();
+    endpoint.queryParamsForTest().setInt(S3Consts.QueryParams.PART_NUMBER, 2);
+
+    assertErrorResponse(INVALID_PART, () -> get(endpoint, BUCKET_NAME, KEY_NAME));
+    verify(proxy, never()).headS3ObjectWithExpiration(anyString(), anyString());
+
+    when(headers.getHeaderString(IF_MATCH_HEADER)).thenReturn("\"wrong-etag\"");
+    assertErrorResponse(PRECOND_FAILED, () -> get(endpoint, BUCKET_NAME, KEY_NAME));
+
+    when(headers.getHeaderString(IF_MATCH_HEADER)).thenReturn(eTag);
+    assertErrorResponse(INVALID_PART, () -> get(endpoint, BUCKET_NAME, KEY_NAME));
+
+    when(headers.getHeaderString(IF_MATCH_HEADER)).thenReturn(null);
+    when(headers.getHeaderString(IF_NONE_MATCH_HEADER)).thenReturn(eTag);
+    assertEquals(Response.Status.NOT_MODIFIED.getStatusCode(), get(endpoint, BUCKET_NAME, KEY_NAME).getStatus());
   }
 
   @Test

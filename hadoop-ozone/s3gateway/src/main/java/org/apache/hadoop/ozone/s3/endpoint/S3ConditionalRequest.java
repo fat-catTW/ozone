@@ -89,6 +89,14 @@ final class S3ConditionalRequest {
     }
   }
 
+  /** Returns true if the request has any of the conditional headers of the given context. */
+  static boolean hasPreconditions(HttpHeaders headers, PreconditionContext context) {
+    return headers.getHeaderString(context.ifMatchHeader) != null
+        || headers.getHeaderString(context.ifNoneMatchHeader) != null
+        || headers.getHeaderString(context.ifModifiedSinceHeader) != null
+        || headers.getHeaderString(context.ifUnmodifiedSinceHeader) != null;
+  }
+
   /**
    * Evaluates preconditions based on the given context.
    *

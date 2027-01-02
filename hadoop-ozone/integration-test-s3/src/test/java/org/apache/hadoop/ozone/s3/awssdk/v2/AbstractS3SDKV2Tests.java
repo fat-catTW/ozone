@@ -3204,6 +3204,39 @@ public abstract class AbstractS3SDKV2Tests extends OzoneTestBase implements Clus
     assertEquals("InvalidPart", exception.awsErrorDetails().errorCode());
   }
 
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testPreconditionsTakePrecedenceOverNonexistentPart(boolean multipart, @TempDir Path tempDir)
+      throws Exception {
+    String bucketName = getBucketName();
+    String keyName = getKeyName();
+    s3Client.createBucket(b -> b.bucket(bucketName));
+    if (multipart) {
+      File partFile = tempDir.resolve("part").toFile();
+      createFile(partFile, 10);
+      multipartUpload(bucketName, keyName, partFile, 10, Collections.emptyMap(), Collections.emptyList());
+    } else {
+      s3Client.putObject(b -> b.bucket(bucketName).key(keyName), RequestBody.fromString("content"));
+    }
+    String eTag = s3Client.headObject(b -> b.bucket(bucketName).key(keyName)).eTag();
+
+    assertNonexistentPartStatus(412, bucketName, keyName, "\"wrong-etag\"", null);
+    assertNonexistentPartStatus(304, bucketName, keyName, null, eTag);
+    assertNonexistentPartStatus(400, bucketName, keyName, eTag, null);
+    assertNonexistentPartStatus(400, bucketName, keyName, null, "\"wrong-etag\"");
+  }
+
+  private void assertNonexistentPartStatus(int expected, String bucketName, String keyName, String ifMatch,
+      String ifNoneMatch) {
+    S3Exception getException = assertThrows(S3Exception.class, () -> s3Client.getObjectAsBytes(b -> b
+        .bucket(bucketName).key(keyName).partNumber(2).ifMatch(ifMatch).ifNoneMatch(ifNoneMatch)));
+    assertThat(getException.statusCode()).isEqualTo(expected);
+
+    S3Exception headException = assertThrows(S3Exception.class, () -> s3Client.headObject(b -> b
+        .bucket(bucketName).key(keyName).partNumber(2).ifMatch(ifMatch).ifNoneMatch(ifNoneMatch)));
+    assertThat(headException.statusCode()).isEqualTo(expected);
+  }
+
   @Test
   public void testHeadObjectPartNumber(@TempDir Path tempDir) throws Exception {
     final String bucketName = getBucketName();

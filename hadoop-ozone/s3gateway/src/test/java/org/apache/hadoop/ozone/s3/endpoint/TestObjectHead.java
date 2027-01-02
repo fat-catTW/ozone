@@ -35,6 +35,7 @@ import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.put;
 import static org.apache.hadoop.ozone.s3.endpoint.EndpointTestUtils.uploadPart;
 import static org.apache.hadoop.ozone.s3.endpoint.TestObjectGet.EXPIRES1;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_ARGUMENT;
+import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_PART;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_RANGE;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.INVALID_REQUEST;
 import static org.apache.hadoop.ozone.s3.exception.S3ErrorTable.PRECOND_FAILED;
@@ -282,6 +283,26 @@ public class TestObjectHead {
     response = keyEndpoint.head(bucketName, "etag-key");
     assertEquals(Response.Status.NOT_MODIFIED.getStatusCode(),
         response.getStatus());
+  }
+
+  @Test
+  public void testHeadPreconditionsTakePrecedenceOverNonexistentPart() throws Exception {
+    assertSucceeds(() -> put(keyEndpoint, bucketName, "etag-key", "head-content"));
+    String eTag = keyEndpoint.head(bucketName, "etag-key").getHeaderString(HttpHeaders.ETAG);
+    assertNotNull(eTag);
+    keyEndpoint.queryParamsForTest().setInt(S3Consts.QueryParams.PART_NUMBER, 2);
+
+    assertErrorResponse(INVALID_PART, () -> keyEndpoint.head(bucketName, "etag-key"));
+
+    when(headers.getHeaderString(IF_MATCH_HEADER)).thenReturn("\"wrong-etag\"");
+    assertErrorResponse(PRECOND_FAILED, () -> keyEndpoint.head(bucketName, "etag-key"));
+
+    when(headers.getHeaderString(IF_MATCH_HEADER)).thenReturn(eTag);
+    assertErrorResponse(INVALID_PART, () -> keyEndpoint.head(bucketName, "etag-key"));
+
+    when(headers.getHeaderString(IF_MATCH_HEADER)).thenReturn(null);
+    when(headers.getHeaderString(IF_NONE_MATCH_HEADER)).thenReturn(eTag);
+    assertEquals(Response.Status.NOT_MODIFIED.getStatusCode(), keyEndpoint.head(bucketName, "etag-key").getStatus());
   }
 
   @Test

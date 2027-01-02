@@ -387,15 +387,16 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       String rangeHeaderVal = getHeaders().getHeaderString(RANGE_HEADER);
       final int partNumber = parsePartNumber(rangeHeaderVal, keyPath);
 
-      S3KeyReadResult<OzoneKeyDetails> readResult = (partNumber != 0) ?
-          getClientProtocol().getS3KeyDetailsWithExpiration(bucketName, keyPath, partNumber) :
-          getClientProtocol().getS3KeyDetailsWithExpiration(bucketName, keyPath);
-      OzoneKeyDetails keyDetails = readResult.getKey();
-
-      validateFileKey(keyPath, keyDetails);
-
-      Response conditionalResponse = S3ConditionalRequest.evaluatePreconditions(
-          getHeaders(), keyPath, keyDetails, S3ConditionalRequest.PreconditionContext.READ);
+      S3KeyReadResult<OzoneKeyDetails> readResult = null;
+      Response conditionalResponse;
+      try {
+        readResult = (partNumber != 0) ?
+            getClientProtocol().getS3KeyDetailsWithExpiration(bucketName, keyPath, partNumber) :
+            getClientProtocol().getS3KeyDetailsWithExpiration(bucketName, keyPath);
+        conditionalResponse = evaluateReadPreconditions(keyPath, readResult.getKey());
+      } catch (OMException ex) {
+        conditionalResponse = evaluatePreconditionsForInvalidPart(bucketName, keyPath, ex);
+      }
       if (conditionalResponse != null) {
         long metadataLatencyNs = getMetrics().updateGetKeyMetadataStats(
             startNanos);
@@ -405,6 +406,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
         return conditionalResponse;
       }
 
+      OzoneKeyDetails keyDetails = readResult.getKey();
       long length = keyDetails.getDataSize();
 
       LOG.debug("Data length of the key {} is {}", keyPath, length);
@@ -490,6 +492,33 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       getMetrics().updateGetKeyFailureStats(startNanos);
       throw ex;
     }
+  }
+
+  private Response evaluateReadPreconditions(String keyPath, OzoneKey key) throws IOException {
+    validateFileKey(keyPath, key);
+    return S3ConditionalRequest.evaluatePreconditions(
+        getHeaders(), keyPath, key, S3ConditionalRequest.PreconditionContext.READ);
+  }
+
+  /**
+   * Like in S3, a failed condition takes precedence over a nonexistent part. OM rejects such a part without returning
+   * the key, so the conditions are evaluated on the key looked up without the part number.
+   *
+   * @return the 304 response if the key is not modified
+   * @throws OMException the given exception, if it is not about an invalid part or no condition failed
+   */
+  private Response evaluatePreconditionsForInvalidPart(String bucketName, String keyPath, OMException ex)
+      throws IOException {
+    if (ex.getResult() != ResultCodes.INVALID_PART
+        || !S3ConditionalRequest.hasPreconditions(getHeaders(), S3ConditionalRequest.PreconditionContext.READ)) {
+      throw ex;
+    }
+    Response response = evaluateReadPreconditions(keyPath,
+        getClientProtocol().headS3ObjectWithExpiration(bucketName, keyPath).getKey());
+    if (response == null) {
+      throw ex;
+    }
+    return response;
   }
 
   private int parsePartNumber(String rangeHeaderVal, String keyPath) {
@@ -685,7 +714,7 @@ public class ObjectEndpoint extends ObjectOperationHandler {
     long startNanos = context.getStartNanos();
     ServerSideEncryption.rejectCustomerKey(getHeaders(), keyPath);
 
-    S3KeyReadResult<OzoneKey> readResult;
+    S3KeyReadResult<OzoneKey> readResult = null;
     OzoneKey key;
     RangeHeader rangeHeader = null;
     try {
@@ -697,20 +726,23 @@ public class ObjectEndpoint extends ObjectOperationHandler {
       final int partNumber = parsePartNumber(rangeHeaderVal, keyPath);
 
       // A partNumber is validated against the object's parts and yields the
-      // metadata of that part; an out-of-range part throws InvalidPart.
-      readResult = (partNumber != 0) ?
-          getClientProtocol().headS3ObjectWithExpiration(bucketName, keyPath, partNumber) :
-          getClientProtocol().headS3ObjectWithExpiration(bucketName, keyPath);
-      key = readResult.getKey();
-
-      validateFileKey(keyPath, key);
-      Response conditionalResponse = S3ConditionalRequest.evaluatePreconditions(
-          getHeaders(), keyPath, key, S3ConditionalRequest.PreconditionContext.READ);
+      // metadata of that part; an out-of-range part throws InvalidPart,
+      // unless a condition fails.
+      Response conditionalResponse;
+      try {
+        readResult = (partNumber != 0) ?
+            getClientProtocol().headS3ObjectWithExpiration(bucketName, keyPath, partNumber) :
+            getClientProtocol().headS3ObjectWithExpiration(bucketName, keyPath);
+        conditionalResponse = evaluateReadPreconditions(keyPath, readResult.getKey());
+      } catch (OMException ex) {
+        conditionalResponse = evaluatePreconditionsForInvalidPart(bucketName, keyPath, ex);
+      }
       if (conditionalResponse != null) {
         getMetrics().updateHeadKeySuccessStats(startNanos);
         auditReadSuccess(context.getAction());
         return conditionalResponse;
       }
+      key = readResult.getKey();
 
       if (rangeHeaderVal != null && S3ConditionalRequest.evaluateIfRange(getHeaders(), signatureInfo, key)) {
         rangeHeader = RangeHeaderParserUtil.parseRangeHeader(rangeHeaderVal, key.getDataSize());
